@@ -310,8 +310,50 @@ class SharedContentTests(unittest.TestCase):
     def test_unshared_deletes_files_when_enabled(self):
         dl = FakeDownloader(torrents=[owned_torrent(H1)])
         state = {"owned": {H1: {"downloader": "qb"}}}
-        engine(FakeSite(Assignment(1, "", 2048, [item(H1, "remove")])), [dl], state, delete_files=False).run()
+        r = engine(FakeSite(Assignment(1, "", 2048, [item(H1, "remove")])), [dl], state, delete_files=False).run()
         self.assertEqual(dl.removed, [(H1, False)])
+        self.assertEqual(local_text(r.assignments[0], lambda _: ""), "本轮已删除（保留文件）")
+
+    def test_nosubfolder_unrelated_torrent_still_deletes_files(self):
+        # qB 中 NoSubfolder 种子 content_path == save_path，不能把同目录下其他无关种子误判成共用
+        mine = owned_torrent(H1, name="MovieA")
+        nosub = ClientTorrent(H2, "OtherPack", SAVE, SAVE, set(), 1.0, "seeding")
+        dl = FakeDownloader(torrents=[mine, nosub])
+        dl.file_paths = lambda h, sp="": {f"{SAVE}/MovieA/a.mkv"} if h == H1 else {f"{SAVE}/other.mkv"}
+        state = {"owned": {H1: {"downloader": "qb"}}}
+        r = engine(FakeSite(Assignment(1, "", 2048, [item(H1, "remove")])), [dl], state).run()
+        self.assertEqual(dl.removed, [(H1, True)])
+        self.assertEqual(local_text(r.assignments[0], lambda _: ""), "本轮已删除（连文件）")
+
+    def test_nosubfolder_shared_file_keeps_files(self):
+        mine = owned_torrent(H1, name="Ep01.mkv")
+        nosub = ClientTorrent(H2, "PackNoSub", SAVE, SAVE, set(), 1.0, "seeding")
+        dl = FakeDownloader(torrents=[mine, nosub])
+        dl.file_paths = lambda h, sp="": {f"{SAVE}/Ep01.mkv"} if h == H1 else {f"{SAVE}/Ep01.mkv", f"{SAVE}/Ep02.mkv"}
+        state = {"owned": {H1: {"downloader": "qb"}}}
+        r = engine(FakeSite(Assignment(1, "", 2048, [item(H1, "remove")])), [dl], state).run()
+        self.assertEqual(dl.removed, [(H1, False)])
+        self.assertEqual(local_text(r.assignments[0], lambda _: ""), "本轮已删除（共用内容，保留文件）")
+
+    def test_metadl_empty_files_does_not_block_delete_files(self):
+        mine = owned_torrent(H1, name="MovieA")
+        meta = ClientTorrent(H2, "", SAVE, SAVE, set(), 0.0, "downloading")
+        dl = FakeDownloader(torrents=[mine, meta])
+        dl.file_paths = lambda h, sp="": {f"{SAVE}/MovieA/a.mkv"} if h == H1 else set()
+        state = {"owned": {H1: {"downloader": "qb"}}}
+        engine(FakeSite(Assignment(1, "", 2048, [item(H1, "remove")])), [dl], state).run()
+        self.assertEqual(dl.removed, [(H1, True)])
+
+    def test_pack_and_single_episode_shared_keeps_files(self):
+        # 合集在 Show.S01，单集指向 Show.S01/S01E01.mkv：下架单集只删种子、不删文件，不影响合集做种
+        ep = ClientTorrent(H1, "S01E01.mkv", f"{SAVE}/Show.S01", f"{SAVE}/Show.S01/S01E01.mkv", {TAG}, 1.0, "seeding")
+        pack = ClientTorrent(H2, "Show.S01", SAVE, f"{SAVE}/Show.S01", {TAG}, 1.0, "seeding")
+        dl = FakeDownloader(torrents=[ep, pack])
+        state = {"owned": {H1: {"downloader": "qb"}, H2: {"downloader": "qb"}}}
+        r = engine(FakeSite(Assignment(1, "", 2048, [item(H1, "remove"), item(H2, "keep")])), [dl], state).run()
+        self.assertEqual(dl.removed, [(H1, False)])
+        row_h1 = next(row for row in r.assignments if row["info_hash"] == H1)
+        self.assertEqual(local_text(row_h1, lambda _: ""), "本轮已删除（共用内容，保留文件）")
 
 
 class FailSafeTests(unittest.TestCase):
@@ -523,7 +565,7 @@ class SnapshotTests(unittest.TestCase):
         got = {h: (rows[h]["local"], rows[h]["detail"]) for h in rows}
         self.assertEqual(got, {
             h_own: ("owned", ""), h_dl: ("owned", ""), h_ext: ("external", ""), h_add: ("added", ""),
-            h_cap: ("pending", "add_cap"), h_back: ("backoff", "http_404"), h_rm: ("removed", ""),
+            h_cap: ("pending", "add_cap"), h_back: ("backoff", "http_404"), h_rm: ("removed", "with_files"),
             h_rmext: ("not_owned", ""), h_gone: ("gone", ""),
         })
         clock = lambda t: "CLOCK"  # noqa: E731
@@ -534,7 +576,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(texts[h_add], "本轮已加")
         self.assertEqual(texts[h_cap], "待加种（本轮已达加种上限）")
         self.assertEqual(texts[h_back], "加种失败退避到 CLOCK")
-        self.assertEqual(texts[h_rm], "本轮已删除")
+        self.assertEqual(texts[h_rm], "本轮已删除（连文件）")
         self.assertEqual(texts[h_rmext], "不是插件加的，不删")
         self.assertEqual(texts[h_gone], "站点已收回，下载器里已没有")
         self.assertEqual((rows[h_rm]["downloader"], rows[h_rm]["reason"]), ("qb", "surplus"))

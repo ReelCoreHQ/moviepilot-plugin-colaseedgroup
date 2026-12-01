@@ -120,6 +120,10 @@ class Downloader:
     def remove(self, info_hash: str, delete_files: bool) -> bool:
         raise NotImplementedError
 
+    def file_paths(self, info_hash: str, save_path: str = "") -> Optional[Set[str]]:
+        """返回种子在下载器里的规范化文件路径集合；拿不到时返回 None。"""
+        return None
+
     def speed_limits(self) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -197,6 +201,20 @@ class QbDownloader(Downloader):
     def remove(self, info_hash: str, delete_files: bool) -> bool:
         self._qbc()
         return bool(self._mp.delete_torrents(delete_file=delete_files, ids=info_hash))
+
+    def file_paths(self, info_hash: str, save_path: str = "") -> Optional[Set[str]]:
+        qbc = self._qbc()
+        try:
+            rows = qbc.torrents_files(torrent_hash=info_hash)
+        except Exception:
+            return None
+        base = norm_path(save_path)
+        out: Set[str] = set()
+        for row in rows or []:
+            rel = str(_get(row, "name", default="") or "").strip()
+            if rel:
+                out.add(norm_path(posixpath.join(base, rel) if base else rel))
+        return out
 
     def resume(self, info_hash: str) -> bool:
         self._qbc()
@@ -305,6 +323,21 @@ class TrDownloader(Downloader):
     def remove(self, info_hash: str, delete_files: bool) -> bool:
         self._trc()
         return bool(self._mp.delete_torrents(delete_file=delete_files, ids=info_hash))
+
+    def file_paths(self, info_hash: str, save_path: str = "") -> Optional[Set[str]]:
+        trc = self._trc()
+        try:
+            torrent = trc.get_torrent(info_hash)
+            files = torrent.files() if callable(getattr(torrent, "files", None)) else _get(torrent, "files", default=[])
+        except Exception:
+            return None
+        base = norm_path(save_path)
+        out: Set[str] = set()
+        for row in files or []:
+            rel = str(_get(row, "name", default="") or "").strip()
+            if rel:
+                out.add(norm_path(posixpath.join(base, rel) if base else rel))
+        return out
 
     def resume(self, info_hash: str) -> bool:
         self._trc()

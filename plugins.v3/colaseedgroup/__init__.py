@@ -36,7 +36,7 @@ from .engine import (
 )
 from .site import SiteClient
 
-PLUGIN_VERSION = "0.7.3"
+PLUGIN_VERSION = "0.7.4"
 DEFAULT_SITE = "https://www.colapt.com"
 KEY_PAGE = "https://www.colapt.com/account/tracker?tab=api"
 DEFAULT_TAG = "可乐保种组"
