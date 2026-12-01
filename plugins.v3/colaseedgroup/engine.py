@@ -23,7 +23,7 @@
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .clients import ClientError, ClientTorrent, Downloader, norm_path, path_within
 from .site import MAX_NAME, Assignment, AssignmentItem, SiteClient, SiteError, version_below
@@ -74,6 +74,12 @@ def local_text(row: Dict[str, Any], fmt_time: Callable[[float], str]) -> str:
     if local == "backoff":
         return f"加种失败退避到 {fmt_time(float(row.get('until') or 0))}"
     if local == "removed":
+        if detail == "shared_kept":
+            return "本轮已删除（共用内容，保留文件）"
+        if detail == "files_kept":
+            return "本轮已删除（保留文件）"
+        if detail == "with_files":
+            return "本轮已删除（连文件）"
         return "本轮已删除"
     if local == "remove_pending":
         # 站点收回的派单由插件自己处理，成员不用管（删种闸门关、到了每轮上限都是下一轮再删）
@@ -265,6 +271,7 @@ class Engine:
         self.log = log
         self.now = now
         self._removed_from: Dict[str, str] = {}
+        self._removed_detail: Dict[str, str] = {}
 
     # ---------------- 小工具 ----------------
     def _info(self, msg: str) -> None:
@@ -422,9 +429,10 @@ class Engine:
                 report.skipped[h] = "delete_cap"
                 continue
             self._checkpoint()
-            delete_files = self.settings.delete_files and not self._content_shared(h, torrent, listings)
-            if self.settings.delete_files and not delete_files:
-                self._info(f"{short(h)} 的内容路径还被别的种子用着（辅种），只删种子、保留文件")
+            shared = self._content_shared(by_name, dl, h, torrent, listings) if self.settings.delete_files else None
+            delete_files = self.settings.delete_files and not shared
+            if shared:
+                self._info(f"{short(h)} 的内容路径与 {shared} 共用（辅种），只删种子、保留文件")
             try:
                 ok = dl.remove(h, delete_files)
             except ClientError as err:
@@ -438,27 +446,60 @@ class Engine:
             done += 1
             report.removed.append(h)
             self._removed_from[h] = dl.name
+            if delete_files:
+                self._removed_detail[h] = "with_files"
+            elif shared:
+                self._removed_detail[h] = "shared_kept"
+            else:
+                self._removed_detail[h] = "files_kept"
             self._info(f"站点收回派单：已从 {dl.name} 删除 {short(h)}（种子 {item.torrent_id}，"
                        f"{'连文件' if delete_files else '只删种子'}）")
         if done >= self.settings.max_deletes and any(v == "delete_cap" for v in report.skipped.values()):
             self._info(f"已达每轮删除上限 {self.settings.max_deletes}，其余下轮再删")
 
     @staticmethod
-    def _content_shared(h: str, torrent: ClientTorrent, listings: Dict[str, List[ClientTorrent]]) -> bool:
-        """所选下载器里有没有别的种子跟它用同一份内容（同一路径，或一方是另一方的子路径）。"""
+    def _content_shared(by_name: Dict[str, Downloader], dl: Downloader, h: str, torrent: ClientTorrent,
+                        listings: Dict[str, List[ClientTorrent]]) -> Optional[str]:
+        """所选下载器里有没有别的种子跟它用同一份内容（同一路径，或一方是另一方的子路径）。
+        返回冲突描述字符串；无共用返回 None。
+
+        qB 里「不创建子文件夹（NoSubfolder）」或正在拉元数据（metaDL）的种子，其 content_path 会退化
+        为 save_path 本身；不能拿整个 save_path 目录做 path_within 通配（否则一颗种子会锁死同目录下
+        所有无关种子），这类退化场景改为拉取下载器的真实文件列表做交集判定。"""
         mine = norm_path(torrent.content_path)
         if not mine:
-            return True  # 拿不到内容路径时按共用处理：宁可留文件
-        for rows in listings.values():
+            return "内容路径为空"  # 拿不到内容路径时按共用处理：宁可留文件
+        mine_save = norm_path(torrent.save_path)
+        mine_deg = bool(mine_save) and mine == mine_save
+        mine_files_loaded = False
+        mine_files: Optional[Set[str]] = None
+        for other_dl_name, rows in listings.items():
+            other_dl = by_name.get(other_dl_name)
             for other in rows:
                 if other.info_hash == h:
                     continue
                 theirs = norm_path(other.content_path)
                 if not theirs:
                     continue
-                if theirs == mine or path_within(theirs, mine) or path_within(mine, theirs):
-                    return True
-        return False
+                if not (theirs == mine or path_within(theirs, mine) or path_within(mine, theirs)):
+                    continue
+                their_save = norm_path(other.save_path)
+                their_deg = bool(their_save) and theirs == their_save
+                label = f"{short(other.info_hash)}({other.name or theirs})"
+                if not mine_deg and not their_deg:
+                    return label
+                # 至少一方 content_path 退化为 save_path：按真实文件路径集合求交集
+                if not mine_files_loaded:
+                    mine_files = dl.file_paths(h, mine_save)
+                    mine_files_loaded = True
+                their_files = other_dl.file_paths(other.info_hash, their_save) if other_dl else None
+                if their_files is not None and not their_files:
+                    continue  # 如 metaDL 尚无文件列表，不阻塞无关种子
+                if mine_files is None or their_files is None:
+                    return f"{label}(无法读取文件列表)"
+                if mine_files & their_files:
+                    return label
+        return None
 
     # ---------------- 加种 ----------------
     def _apply_adds(self, report: RunReport, wanted: List[AssignmentItem],
@@ -663,7 +704,8 @@ class Engine:
             # 记账的那台（或任一台）列不出来时，没看到 ≠ 没有
             blind = not present and bool(failed) and (not rec or rec.get("downloader") in failed)
             if h in report.removed:
-                row.update(local="removed", downloader=self._removed_from.get(h, ""))
+                row.update(local="removed", detail=self._removed_detail.get(h, ""),
+                           downloader=self._removed_from.get(h, ""))
             elif item.action == "remove":
                 if mine:
                     row.update(local="remove_pending", detail=head or blocked)
