@@ -50,14 +50,18 @@ class FakeSite:
 
 
 class FakeDownloader(Downloader):
-    def __init__(self, name="qb", type_="qbittorrent", torrents=None):
+    def __init__(self, name="qb", type_="qbittorrent", torrents=None, free_bytes=None):
         self.name, self.type = name, type_
         self.torrents = {t.info_hash: t for t in (torrents or [])}
         self.added, self.removed = [], []
         self.fail_list = False
         self.duplicate = False
         self.on_remove = None
+        self.free_bytes = free_bytes
         self.calls = []
+
+    def free_space(self, save_path=""):
+        return self.free_bytes() if callable(self.free_bytes) else self.free_bytes
 
     def list_torrents(self):
         if self.fail_list:
@@ -100,8 +104,8 @@ class FakeDownloader(Downloader):
         return True
 
 
-def item(h, action, tid=1, url=None, name="", reason=""):
-    return AssignmentItem(info_hash=h, torrent_id=tid, size=1024, action=action, download_url=url or f"/d/{tid}",
+def item(h, action, tid=1, url=None, name="", reason="", size=1024):
+    return AssignmentItem(info_hash=h, torrent_id=tid, size=size, action=action, download_url=url or f"/d/{tid}",
                           name=name, reason=reason)
 
 
@@ -112,7 +116,10 @@ def owned_torrent(h, name="Movie", save=SAVE, tags=(TAG,)):
 def engine(site, dls, state=None, **kw):
     settings = Settings(save_path=SAVE, tag=TAG, max_adds=kw.pop("max_adds", 5),
                         max_deletes=kw.pop("max_deletes", 5), delete_files=kw.pop("delete_files", True),
-                        auto_takeover=kw.pop("auto_takeover", False))
+                        auto_takeover=kw.pop("auto_takeover", False),
+                        pick_policy=kw.pop("pick_policy", "most_free"),
+                        min_free_gib=kw.pop("min_free_gib", 0),
+                        downloader_min_free_gib=kw.pop("downloader_min_free_gib", {}))
     saved = []
     e = Engine(site, dls, settings, state if state is not None else {}, lambda s: saved.append(True),
                plugin_version=kw.pop("version", "0.7.0"), stop=kw.pop("stop", None), log=LOG)
@@ -899,6 +906,132 @@ class GroupingTests(unittest.TestCase):
                                                                 last_seeded_at=5.0)]))
         r = engine(site, [FakeDownloader(torrents=[owned_torrent(H1)])], {"owned": {H1: {"downloader": "qb"}}}).run()
         self.assertEqual((r.assignments[0]["observed"], r.assignments[0]["last_seeded_at"]), (True, 5.0))
+
+
+class DownloaderSchedulingTests(unittest.TestCase):
+    """多下载器分配策略与剩余空间保护：硬准入（有效空间 − 本种体积 ≥ 留白）+ 软排序（most_free / manual / least_count）。"""
+
+    GIB = 1024 ** 3
+
+    def _pair(self, name, tid, size_gib):
+        data, h = make_torrent(name)
+        return item(h, "add", tid=tid, name=name, size=size_gib * self.GIB), (f"/d/{tid}", data), h
+
+    def test_most_free_deducts_added_this_round(self):
+        # dl1 剩 200G，dl2 剩 160G，留白 50G；连加三颗 30G：200→170→140，第 2 颗仍选 dl1(170>160)，第 3 颗切到 dl2(160>140)
+        it1, t1, h1 = self._pair("F1", 1, 30)
+        it2, t2, h2 = self._pair("F2", 2, 30)
+        it3, t3, h3 = self._pair("F3", 3, 30)
+        dl1 = FakeDownloader("dl1", free_bytes=200 * self.GIB)
+        dl2 = FakeDownloader("dl2", free_bytes=160 * self.GIB)
+        site = FakeSite(Assignment(1, "", 2048, [it1, it2, it3]), torrents=dict([t1, t2, t3]))
+        r = engine(site, [dl1, dl2], {}, pick_policy="most_free", min_free_gib=50).run()
+        self.assertEqual(r.added, [h1, h2, h3])
+        self.assertEqual([x[0] for x in dl1.added], [h1, h2])
+        self.assertEqual([x[0] for x in dl2.added], [h3])
+
+    def test_manual_fills_in_order_then_overflows(self):
+        # manual：dl1 剩 100G、留白 50G → 最多吃 50G；dl2 剩 300G
+        # 两颗 30G：第 1 颗进 dl1（100-30=70>=50），第 2 颗 dl1 只剩 70-30=40<50 → 顺位到 dl2
+        it1, t1, h1 = self._pair("M1", 1, 30)
+        it2, t2, h2 = self._pair("M2", 2, 30)
+        dl1 = FakeDownloader("dl1", free_bytes=100 * self.GIB)
+        dl2 = FakeDownloader("dl2", free_bytes=300 * self.GIB)
+        site = FakeSite(Assignment(1, "", 2048, [it1, it2]), torrents=dict([t1, t2]))
+        r = engine(site, [dl1, dl2], {}, pick_policy="manual", min_free_gib=50).run()
+        self.assertEqual(r.added, [h1, h2])
+        self.assertEqual([x[0] for x in dl1.added], [h1])
+        self.assertEqual([x[0] for x in dl2.added], [h2])
+
+    def test_least_count_skips_full_downloader(self):
+        # dl1 只有 0 颗但只剩 40G（低于留白 50G）；dl2 已有 3 颗但剩 200G → 淘汰 dl1，加到 dl2
+        it1, t1, h1 = self._pair("L1", 1, 10)
+        dl1 = FakeDownloader("dl1", free_bytes=40 * self.GIB)
+        dl2 = FakeDownloader("dl2", free_bytes=200 * self.GIB)
+        state = {"owned": {hxx(i): {"downloader": "dl2"} for i in range(1, 4)}}
+        site = FakeSite(Assignment(1, "", 2048, [it1]), torrents=dict([t1]))
+        r = engine(site, [dl1, dl2], state, pick_policy="least_count", min_free_gib=50).run()
+        self.assertEqual(r.added, [h1])
+        self.assertEqual(dl1.added, [])
+        self.assertEqual([x[0] for x in dl2.added], [h1])
+
+    def test_in_flight_unallocated_bytes_deducted(self):
+        # dl1 磁盘报剩 120G，但有 1 颗 100G 种子正在下载进度 20%（还有 80G 未落盘）→ 有效可用空间 40G < 50G 留白
+        # dl2 剩 100G 无在途 → 应选 dl2，不能把 dl1 打爆
+        in_dl = ClientTorrent(H1, "BigDL", "/d/other", "/d/other/BigDL", set(), 0.2, "downloading",
+                              size=100 * self.GIB)
+        dl1 = FakeDownloader("dl1", torrents=[in_dl], free_bytes=120 * self.GIB)
+        dl2 = FakeDownloader("dl2", free_bytes=100 * self.GIB)
+        it1, t1, h1 = self._pair("IF1", 1, 20)
+        site = FakeSite(Assignment(1, "", 2048, [it1]), torrents=dict([t1]))
+        r = engine(site, [dl1, dl2], {}, pick_policy="most_free", min_free_gib=50).run()
+        self.assertEqual(r.added, [h1])
+        self.assertEqual(dl1.added, [])
+        self.assertEqual([x[0] for x in dl2.added], [h1])
+
+    def test_no_space_skips_without_backoff_and_does_not_block_smaller(self):
+        # 唯一一台下载器剩 80G、留白 50G → 最多装 30G
+        # 派单：先来 50G 大种（装不下），再来 20G 小种（装得下）
+        big, t_big, h_big = self._pair("Big", 1, 50)
+        small, t_small, h_small = self._pair("Small", 2, 20)
+        dl = FakeDownloader("dl1", free_bytes=80 * self.GIB)
+        site = FakeSite(Assignment(1, "", 2048, [big, small]), torrents=dict([t_big, t_small]))
+        state = {}
+        r = engine(site, [dl], state, pick_policy="most_free", min_free_gib=50).run()
+        self.assertEqual(r.added, [h_small])
+        self.assertEqual(r.skipped[h_big], "no_space")
+        self.assertNotIn(h_big, state["backoff"])           # 空间不足不进退避
+        self.assertEqual(site.downloads, ["/d/2"])          # 装不下的大种连 .torrent 都不下
+        big_row = next(row for row in r.assignments if row["info_hash"] == h_big)
+        self.assertEqual((big_row["local"], big_row["detail"]), ("pending", "no_space"))
+        self.assertFalse(is_problem(big_row))
+        self.assertEqual(local_text(big_row, lambda _: ""), "待加种（下载器剩余空间不足）")
+        groups = group_assignments(r.assignments, lambda _: "")
+        active = next(s for s in groups["sections"] if s["key"] == "active")
+        self.assertEqual(active["pending"][0]["label"], "下载器剩余空间不足")
+
+    def test_zero_reserve_still_blocks_physically_unfit_torrent(self):
+        big, t_big, h_big = self._pair("TooBig", 1, 50)
+        dl = FakeDownloader("dl1", free_bytes=30 * self.GIB)
+        site = FakeSite(Assignment(1, "", 2048, [big]), torrents=dict([t_big]))
+        r = engine(site, [dl], {}, min_free_gib=0).run()
+        self.assertEqual(r.added, [])
+        self.assertEqual(r.skipped[h_big], "no_space")
+
+    def test_unknown_free_space_ranks_after_known_fit(self):
+        # dl1 读不到空间（None），dl2 明确有 200G：即使 manual 模式也优先给明确满足空间的 dl2
+        it1, t1, h1 = self._pair("U1", 1, 10)
+        dl1 = FakeDownloader("dl1", free_bytes=None)
+        dl2 = FakeDownloader("dl2", free_bytes=200 * self.GIB)
+        site = FakeSite(Assignment(1, "", 2048, [it1]), torrents=dict([t1]))
+        r = engine(site, [dl1, dl2], {}, pick_policy="manual", min_free_gib=50).run()
+        self.assertEqual(r.added, [h1])
+        self.assertEqual([x[0] for x in dl2.added], [h1])
+
+    def test_per_downloader_min_free_gib_overrides_default(self):
+        # 全局默认留白 50G，但 dl1 单独设 200G（剩 180G → 淘汰），dl2 沿用默认 50G（剩 120G → 放行）
+        it1, t1, h1 = self._pair("PD1", 1, 20)
+        dl1 = FakeDownloader("dl1", free_bytes=180 * self.GIB)
+        dl2 = FakeDownloader("dl2", free_bytes=120 * self.GIB)
+        site = FakeSite(Assignment(1, "", 2048, [it1]), torrents=dict([t1]))
+        r = engine(site, [dl1, dl2], {}, pick_policy="most_free", min_free_gib=50,
+                   downloader_min_free_gib={"dl1": 200}).run()
+        self.assertEqual(r.added, [h1])
+        self.assertEqual(dl1.added, [])
+        self.assertEqual([x[0] for x in dl2.added], [h1])
+
+    def test_remove_frees_space_for_same_round_add(self):
+        # 删种回调模拟磁盘腾出 60G：同轮新种应能立刻加入
+        free = [60 * self.GIB]
+        old = owned_torrent(H1, name="Old")
+        dl = FakeDownloader("dl1", torrents=[old], free_bytes=lambda: free[0])
+        dl.on_remove = lambda: free.__setitem__(0, free[0] + 60 * self.GIB)
+        it_new, t_new, h_new = self._pair("New", 2, 40)
+        site = FakeSite(Assignment(2, "", 2048, [item(H1, "remove", tid=1), it_new]), torrents=dict([t_new]))
+        state = {"owned": {H1: {"downloader": "dl1", "torrent_id": 1}}, "last_revision": 1}
+        r = engine(site, [dl], state, min_free_gib=50).run()
+        self.assertEqual(r.removed, [H1])
+        self.assertEqual(r.added, [h_new])
 
 
 def json_dumps(value):

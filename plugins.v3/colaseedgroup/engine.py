@@ -31,6 +31,11 @@ from .torrent import TorrentError, info_hash
 
 HARD_MAX_ADDS = 50
 HARD_MAX_DELETES = 20
+PICK_POLICIES = ("most_free", "manual", "least_count")
+DEFAULT_PICK_POLICY = "most_free"
+DEFAULT_MIN_FREE_GIB = 50
+MAX_MIN_FREE_GIB = 100_000
+GIB = 1024 ** 3
 # 自动接管每轮上限：接管不下载、不占盘，所以不占「每轮最多加种」的额度；但它会让一颗原本不归插件管的种子
 # 变成「站点收回时会被删」，所以单独限个小数，首次打开时不会一轮接管几百颗（剩下的下一轮接着接）
 MAX_AUTO_TAKEOVERS = 10
@@ -44,7 +49,8 @@ STATE_TO_CONTRACT = {"seeding": "seeding", "downloading": "downloading", "paused
 MAX_SNAPSHOT_ROWS = 2000
 CLIENT_STATE_TEXT = {"seeding": "做种中", "downloading": "下载中", "paused": "已暂停", "queued": "排队中",
                      "checking": "校验中", "error": "出错", "unknown": "状态未知"}
-PENDING_TEXT = {"add_cap": "本轮已达加种上限", "no_download_url": "派单没有下载链接",
+PENDING_TEXT = {"add_cap": "本轮已达加种上限", "no_space": "下载器剩余空间不足",
+                "no_download_url": "派单没有下载链接",
                 "outdated": "插件版本低于站点要求，本轮不加", "client_unavailable": "有下载器不可用，本轮不加"}
 # 排序：异常 → 待加种 → 收回 → 其余
 _PRESENT = ("owned", "added", "taken_over", "external")
@@ -203,8 +209,20 @@ class Settings:
     max_deletes: int = 5
     delete_files: bool = True
     auto_takeover: bool = False
+    pick_policy: str = DEFAULT_PICK_POLICY
+    min_free_gib: int = 0
+    downloader_min_free_gib: Dict[str, int] = field(default_factory=dict)
 
     def capped(self) -> "Settings":
+        policy = self.pick_policy if self.pick_policy in PICK_POLICIES else DEFAULT_PICK_POLICY
+        per_dl: Dict[str, int] = {}
+        for name, val in (self.downloader_min_free_gib or {}).items():
+            if not name or val is None:
+                continue
+            try:
+                per_dl[str(name)] = max(0, min(int(val), MAX_MIN_FREE_GIB))
+            except (TypeError, ValueError):
+                continue
         return Settings(
             save_path=self.save_path,
             tag=self.tag,
@@ -212,6 +230,9 @@ class Settings:
             max_deletes=max(0, min(int(self.max_deletes), HARD_MAX_DELETES)),
             delete_files=bool(self.delete_files),
             auto_takeover=bool(self.auto_takeover),
+            pick_policy=policy,
+            min_free_gib=max(0, min(int(self.min_free_gib), MAX_MIN_FREE_GIB)),
+            downloader_min_free_gib=per_dl,
         )
 
 
@@ -272,6 +293,7 @@ class Engine:
         self.now = now
         self._removed_from: Dict[str, str] = {}
         self._removed_detail: Dict[str, str] = {}
+        self.last_free: Dict[str, Optional[int]] = {}
 
     # ---------------- 小工具 ----------------
     def _info(self, msg: str) -> None:
@@ -371,7 +393,7 @@ class Engine:
             for item in removes:
                 report.skipped[item.info_hash] = f"remove_blocked:{block}"
         if allow_adds:
-            self._apply_adds(report, wanted, index)
+            self._apply_adds(report, wanted, index, listings)
 
         # 成功走完对齐才推进 revision（倒退时不推进，保留更高的那个）
         if not isinstance(last, int) or assignment.revision >= last:
@@ -502,11 +524,41 @@ class Engine:
         return None
 
     # ---------------- 加种 ----------------
+    @staticmethod
+    def _in_flight(rows: List[ClientTorrent], removed: Set[str]) -> int:
+        """下载器里未完成种子尚未落盘的估计体积：避免未开磁盘预分配时连加多颗大种把盘撑爆。"""
+        total = 0
+        for t in rows:
+            if t.info_hash in removed:
+                continue
+            if t.size > 0 and float(t.progress or 0) < 1.0:
+                total += int(t.size * max(0.0, 1.0 - float(t.progress or 0)))
+        return total
+
+    def _effective_free(self, listings: Dict[str, List[ClientTorrent]],
+                        removed: Set[str]) -> Dict[str, Optional[int]]:
+        """每台下载器此刻的有效可用空间（字节）：剩余磁盘空间 − 在途未完成体积。读不到为 None。"""
+        out: Dict[str, Optional[int]] = {}
+        for dl in self.downloaders:
+            try:
+                raw = dl.free_space(self.settings.save_path)
+            except ClientError:
+                raw = None
+            self.last_free[dl.name] = raw
+            if raw is None:
+                out[dl.name] = None
+            else:
+                out[dl.name] = max(0, int(raw) - self._in_flight(listings.get(dl.name, []), removed))
+        return out
+
     def _apply_adds(self, report: RunReport, wanted: List[AssignmentItem],
-                    index: Dict[str, List[Tuple[Downloader, ClientTorrent]]]) -> None:
+                    index: Dict[str, List[Tuple[Downloader, ClientTorrent]]],
+                    listings: Dict[str, List[ClientTorrent]]) -> None:
         added = 0
+        no_space = 0
         now = self.now()
         backoff = self.state["backoff"]
+        free_map = self._effective_free(listings, set(report.removed))
         for item in wanted:
             h = item.info_hash
             present = index.get(h, [])
@@ -532,10 +584,17 @@ class Engine:
             if not item.download_url:
                 report.skipped[h] = "no_download_url"
                 continue
+            dl = self._pick_target(item, free_map)
+            if dl is None:
+                report.skipped[h] = "no_space"
+                no_space += 1
+                continue
             self._checkpoint()
-            ok, reason = self._add_one(item)
+            ok, reason = self._add_one(item, dl)
             if ok:
                 added += 1
+                if free_map.get(dl.name) is not None:
+                    free_map[dl.name] = max(0, int(free_map[dl.name]) - int(item.size or 0))
                 backoff.pop(h, None)
                 report.added.append(h)
             else:
@@ -544,6 +603,8 @@ class Engine:
                 backoff[h] = {"fails": fails, "until": now + step, "reason": reason}
                 report.skipped[h] = f"add_failed:{reason}"
             self._save()
+        if no_space:
+            self._warn(f"有 {no_space} 颗种子因下载器剩余空间不足暂未加入")
 
     def _auto_take_over(self, report: RunReport, item: AssignmentItem,
                         present: List[Tuple[Downloader, ClientTorrent]]) -> None:
@@ -566,15 +627,44 @@ class Engine:
         report.taken_over.append(h)
         self._info(f"自动接管 {display_name(item, [t.name])}")
 
-    def _pick_target(self) -> Downloader:
-        """选加种的下载器：本插件在其上管理的种子最少的那台（同数取配置顺序靠前的）。"""
+    def _reserve_gib(self, name: str) -> int:
+        if name in self.settings.downloader_min_free_gib:
+            return self.settings.downloader_min_free_gib[name]
+        return self.settings.min_free_gib
+
+    def _pick_target(self, item: AssignmentItem, free_map: Dict[str, Optional[int]]) -> Optional[Downloader]:
+        """两层选下载器：
+        1. 硬准入：能读到剩余空间的下载器必须满足「有效可用空间 − 本种体积 ≥ 该台留白阈值」，否则淘汰；
+        2. 软排序：已知满足空间的排在读不到空间的之前，按 pick_policy（most_free / manual / least_count）择优。
+        全部被淘汰返回 None（跳过该种，不退避、不阻塞后续更小的种子）。"""
+        size = int(item.size or 0)
+        candidates: List[Tuple[int, Downloader, Optional[int]]] = []
+        for idx, dl in enumerate(self.downloaders):
+            free = free_map.get(dl.name)
+            reserve = self._reserve_gib(dl.name) * GIB
+            if free is not None and free - size < reserve:
+                continue
+            candidates.append((idx, dl, free))
+        if not candidates:
+            return None
         counts = {d.name: 0 for d in self.downloaders}
         for rec in self.owned.values():
             if rec.get("downloader") in counts:
                 counts[rec["downloader"]] += 1
-        return min(self.downloaders, key=lambda d: counts[d.name])
+        policy = self.settings.pick_policy
 
-    def _add_one(self, item: AssignmentItem) -> Tuple[bool, str]:
+        def key(row: Tuple[int, Downloader, Optional[int]]) -> Tuple[int, ...]:
+            idx, dl, free = row
+            unk = 0 if free is not None else 1
+            if policy == "manual":
+                return (unk, idx)
+            if policy == "least_count":
+                return (unk, counts[dl.name], -(free or 0), idx)
+            return (unk, -(free or 0), counts[dl.name], idx)
+
+        return min(candidates, key=key)[1]
+
+    def _add_one(self, item: AssignmentItem, dl: Downloader) -> Tuple[bool, str]:
         h = item.info_hash
         try:
             data = self.site.download(item.download_url)
@@ -590,7 +680,6 @@ class Engine:
             self._warn(f"种子 {item.torrent_id} 的 info_hash 与派单不符，不加")
             return False, "hash_mismatch"
         self._checkpoint()
-        dl = self._pick_target()
         try:
             result = dl.add(data, self.settings.save_path, self.settings.tag)
         except ClientError as err:

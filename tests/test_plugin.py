@@ -120,8 +120,9 @@ class PluginTests(unittest.TestCase):
         self.assertIn("colaseedgroup", manifest["icon"])
 
     def test_limits_clamped(self):
-        p = make_plugin(max_deletes=500, max_adds=-3, interval=1)
+        p = make_plugin(max_deletes=500, max_adds=-3, interval=1, pick_policy="bogus", min_free_gib=-10)
         self.assertEqual((p._max_deletes, p._max_adds, p._interval), (20, 0, 10))
+        self.assertEqual((p._pick_policy, p._min_free_gib), ("most_free", 0))
 
     def test_service_only_when_configured(self):
         self.assertEqual(len(make_plugin().get_service()), 1)
@@ -352,6 +353,14 @@ class PluginTests(unittest.TestCase):
         self.assertIn('"model": "auto_takeover"', json.dumps(form))
         self.assertFalse(make_plugin()._auto_takeover)
         self.assertTrue(make_plugin(auto_takeover=True)._auto_takeover)
+        self.assertEqual((defaults["pick_policy"], defaults["min_free_gib"]), ("most_free", 50))
+        self.assertIn('"model": "pick_policy"', json.dumps(form))
+        self.assertIn('"model": "min_free_gib"', json.dumps(form))
+        self.assertEqual((make_plugin()._pick_policy, make_plugin()._min_free_gib), ("most_free", 50))
+        self.assertEqual((make_plugin(pick_policy="manual", min_free_gib=120)._pick_policy,
+                          make_plugin(pick_policy="manual", min_free_gib=120)._min_free_gib), ("manual", 120))
+        self.assertEqual(make_plugin(downloader_min_free_gib="qb=100, tr=0, bad=x")._downloader_min_free_gib,
+                         {"qb": 100, "tr": 0})
 
     def test_auto_takeover_full_cycle(self):
         _, h = make_torrent("Theirs.Film")

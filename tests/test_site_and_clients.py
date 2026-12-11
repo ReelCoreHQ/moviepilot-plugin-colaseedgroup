@@ -257,6 +257,31 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(path_within("/a/bc", "/a/b"))
         self.assertTrue(path_within("D:\\dl\\sg\\x", "D:/dl/sg"))
 
+    def test_qb_free_space(self):
+        qbc = types.SimpleNamespace(sync_maindata=lambda: {"server_state": {"free_space_on_disk": 123456}})
+        self.assertEqual(QbDownloader("qb", types.SimpleNamespace(qbc=qbc)).free_space("/d/sg"), 123456)
+        qbc_bad = types.SimpleNamespace(sync_maindata=lambda: {"server_state": {"free_space_on_disk": -1}})
+        self.assertIsNone(QbDownloader("qb", types.SimpleNamespace(qbc=qbc_bad)).free_space("/d/sg"))
+
+        def boom():
+            raise RuntimeError("net")
+        self.assertIsNone(QbDownloader("qb", types.SimpleNamespace(qbc=types.SimpleNamespace(sync_maindata=boom))).free_space())
+
+    def test_tr_free_space_walks_parents(self):
+        seen = []
+
+        def free_space(path):
+            seen.append(path)
+            if path == "/downloads":
+                return 987654
+            raise RuntimeError("missing")
+
+        tr = TrDownloader("tr", types.SimpleNamespace(trc=types.SimpleNamespace(free_space=free_space)))
+        self.assertEqual(tr.free_space("/downloads/a/b"), 987654)
+        self.assertEqual(seen, ["/downloads/a/b", "/downloads/a", "/downloads"])
+        tr_bad = TrDownloader("tr", types.SimpleNamespace(trc=types.SimpleNamespace(free_space=lambda _p: None)))
+        self.assertIsNone(tr_bad.free_space("/a/b"))
+
 
 if __name__ == "__main__":
     unittest.main()
