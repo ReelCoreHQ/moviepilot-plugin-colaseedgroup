@@ -124,6 +124,10 @@ class Downloader:
         """返回种子在下载器里的规范化文件路径集合；拿不到时返回 None。"""
         return None
 
+    def free_space(self, save_path: str = "") -> Optional[int]:
+        """返回剩余磁盘空间（字节）；读不到或不支持时返回 None。"""
+        return None
+
     def speed_limits(self) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -215,6 +219,17 @@ class QbDownloader(Downloader):
             if rel:
                 out.add(norm_path(posixpath.join(base, rel) if base else rel))
         return out
+
+    def free_space(self, save_path: str = "") -> Optional[int]:
+        """剩余磁盘空间（字节），只读：sync/maindata 的 server_state.free_space_on_disk
+        （qB 只报默认保存目录所在的盘）。读不到返回 None。"""
+        try:
+            qbc = self._qbc()
+            state = (qbc.sync_maindata() or {}).get("server_state") or {}
+            value = state.get("free_space_on_disk")
+        except Exception:
+            return None
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else None
 
     def resume(self, info_hash: str) -> bool:
         self._qbc()
@@ -338,6 +353,27 @@ class TrDownloader(Downloader):
             if rel:
                 out.add(norm_path(posixpath.join(base, rel) if base else rel))
         return out
+
+    def free_space(self, save_path: str = "") -> Optional[int]:
+        """剩余磁盘空间（字节），只读：Transmission 的 free-space RPC。专用目录还没建出来时
+        往上找最近一层父目录，最多三层。读不到返回 None。"""
+        try:
+            trc = self._trc()
+        except ClientError:
+            return None
+        path = norm_path(save_path) or "/"
+        for _ in range(4):
+            try:
+                value = trc.free_space(path)
+            except Exception:
+                value = None
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+            parent = posixpath.dirname(path.rstrip("/")) or "/"
+            if parent == path:
+                break
+            path = parent
+        return None
 
     def resume(self, info_hash: str) -> bool:
         self._trc()

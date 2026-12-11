@@ -21,9 +21,13 @@ from .clients import Downloader, norm_path, wrap
 from .engine import (
     ACTION_RESULT_TEXT,
     CAPACITY_HINT,
+    DEFAULT_MIN_FREE_GIB,
+    DEFAULT_PICK_POLICY,
     HARD_MAX_ADDS,
     HARD_MAX_DELETES,
     MAX_AUTO_TAKEOVERS,
+    MAX_MIN_FREE_GIB,
+    PICK_POLICIES,
     Actions,
     Engine,
     Settings,
@@ -36,7 +40,7 @@ from .engine import (
 )
 from .site import SiteClient
 
-PLUGIN_VERSION = "0.7.4"
+PLUGIN_VERSION = "0.7.5"
 DEFAULT_SITE = "https://www.colapt.com"
 KEY_PAGE = "https://www.colapt.com/account/tracker?tab=api"
 DEFAULT_TAG = "可乐保种组"
@@ -314,6 +318,28 @@ def _int(value: Any, default: int, low: int, high: int) -> int:
     return max(low, min(high, number))
 
 
+def _parse_per_downloader_min_free(value: Any) -> Dict[str, int]:
+    """解析按下载器单独配置的保留空间（GiB）：支持 dict 或「名称=GiB」逗号/换行分隔文本。"""
+    out: Dict[str, int] = {}
+    if isinstance(value, dict):
+        items = value.items()
+    else:
+        items = []
+        for part in str(value or "").replace("\n", ",").replace("，", ",").split(","):
+            part = part.strip()
+            if "=" in part:
+                k, _, v = part.partition("=")
+                items.append((k.strip(), v.strip()))
+    for k, v in items:
+        if not k:
+            continue
+        try:
+            out[str(k)] = max(0, min(int(v), MAX_MIN_FREE_GIB))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 class ColaSeedGroup(_PluginBase):
     plugin_name = "可乐保种组"
     plugin_desc = "按可乐PT 站点派单把官种加进下载器保种；站点收回派单时只删本插件自己加的种子。"
@@ -338,6 +364,9 @@ class ColaSeedGroup(_PluginBase):
         self._max_deletes = 5
         self._delete_files = True
         self._auto_takeover = False
+        self._pick_policy = DEFAULT_PICK_POLICY
+        self._min_free_gib = DEFAULT_MIN_FREE_GIB
+        self._downloader_min_free_gib: Dict[str, int] = {}
         self._stop = threading.Event()
 
     # ---------------- 生命周期 ----------------
@@ -357,6 +386,10 @@ class ColaSeedGroup(_PluginBase):
         self._max_deletes = _int(config.get("max_deletes"), 5, 0, HARD_MAX_DELETES)
         self._delete_files = bool(config.get("delete_files", True))
         self._auto_takeover = bool(config.get("auto_takeover", False))
+        policy = str(config.get("pick_policy") or "").strip()
+        self._pick_policy = policy if policy in PICK_POLICIES else DEFAULT_PICK_POLICY
+        self._min_free_gib = _int(config.get("min_free_gib"), DEFAULT_MIN_FREE_GIB, 0, MAX_MIN_FREE_GIB)
+        self._downloader_min_free_gib = _parse_per_downloader_min_free(config.get("downloader_min_free_gib"))
         if not self.get_data("instance_id"):
             self.save_data("instance_id", uuid.uuid4().hex)
         if config.get("onlyonce"):
@@ -534,7 +567,9 @@ class ColaSeedGroup(_PluginBase):
                 downloaders=self._selected(),
                 settings=Settings(save_path=self._save_path, tag=self._tag, max_adds=self._max_adds,
                                   max_deletes=self._max_deletes, delete_files=self._delete_files,
-                                  auto_takeover=self._auto_takeover),
+                                  auto_takeover=self._auto_takeover, pick_policy=self._pick_policy,
+                                  min_free_gib=self._min_free_gib,
+                                  downloader_min_free_gib=self._downloader_min_free_gib),
                 state=state,
                 persist=lambda s: self.save_data("state", s),
                 plugin_version=PLUGIN_VERSION,
@@ -598,10 +633,26 @@ class ColaSeedGroup(_PluginBase):
                     col(6, {"component": "VSelect", "props": {
                         "model": "downloaders", "label": "下载器", "multiple": True, "chips": True,
                         "items": self._downloader_options(),
-                        "hint": "只支持 qBittorrent / Transmission；多台时新种加到本插件管理最少的那台",
+                        "hint": "只支持 qBittorrent / Transmission；选「手动顺序」时按此处先后顺序顺位加种",
                         "persistent-hint": True}}),
                     col(6, text("save_path", "专用保存目录",
                                 "下载器视角的路径；本插件只管这个目录下、带专用标签的种子")),
+                ]},
+                {"component": "VRow", "content": [
+                    col(4, {"component": "VSelect", "props": {
+                        "model": "pick_policy", "label": "多下载器分配策略",
+                        "items": [
+                            {"title": "剩余空间最多（推荐）", "value": "most_free"},
+                            {"title": "手动顺序（按下载器先后顺位填满）", "value": "manual"},
+                            {"title": "保种数量最少", "value": "least_count"},
+                        ],
+                        "hint": "自动扣减在途未落盘体积与本轮已加体积；空间不足暂缓加种，不进退避",
+                        "persistent-hint": True}}),
+                    col(4, text("min_free_gib", "默认保留空间（GiB）",
+                                f"默认 {DEFAULT_MIN_FREE_GIB}，0 = 不额外留白（qB 报默认保存目录所在盘）",
+                                type="number")),
+                    col(4, text("downloader_min_free_gib", "按下载器单独保留空间（GiB）",
+                                "留空沿用默认；格式「名称=GiB」，逗号分隔，如 qb1=100, tr1=200")),
                 ]},
                 {"component": "VRow", "content": [
                     col(3, text("tag", "专用标签")),
@@ -630,6 +681,7 @@ class ColaSeedGroup(_PluginBase):
             "enabled": False, "onlyonce": False, "api_key": "", "site_url": DEFAULT_SITE, "downloaders": [],
             "save_path": DEFAULT_SAVE_PATH, "tag": DEFAULT_TAG, "interval": DEFAULT_INTERVAL,
             "max_adds": DEFAULT_MAX_ADDS, "max_deletes": 5, "delete_files": True, "auto_takeover": False,
+            "pick_policy": DEFAULT_PICK_POLICY, "min_free_gib": DEFAULT_MIN_FREE_GIB, "downloader_min_free_gib": "",
         }
         return form, defaults
 
